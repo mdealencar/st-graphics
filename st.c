@@ -12,6 +12,7 @@
 #include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/types.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -56,6 +57,7 @@ enum term_mode {
 	MODE_ECHO        = 1 << 4,
 	MODE_PRINT       = 1 << 5,
 	MODE_UTF8        = 1 << 6,
+	MODE_COLOR_SCHEME = 1 << 7,
 };
 
 enum cursor_movement {
@@ -169,6 +171,9 @@ static void csihandle(void);
 static void csiparse(void);
 static void csireset(void);
 static void osc_color_response(int, int, int);
+static void xtgettcap(const char *);
+static int colorscheme(void);
+static void sendcolorscheme(void);
 static int eschandle(uchar);
 static void strdump(void);
 static void strhandle(void);
@@ -1190,9 +1195,9 @@ csiparse(void)
 	int sep = ';'; /* colon or semi-colon, but not both */
 
 	csiescseq.narg = 0;
-	if (*p == '?') {
-		csiescseq.priv = 1;
-		p++;
+	csiescseq.priv = 0;
+	if (*p == '?' || *p == '>') {
+		csiescseq.priv = *p++;
 	}
 
 	csiescseq.buf[csiescseq.len] = '\0';
@@ -1745,6 +1750,9 @@ tsetmode(int priv, int set, const int *args, int narg)
 			case 2004: /* 2004: bracketed paste mode */
 				xsetmode(set, MODE_BRCKTPASTE);
 				break;
+			case 2031: /* Color palette update notifications */
+				MODBIT(term.mode, set, MODE_COLOR_SCHEME);
+				break;
 			/* Not implemented mouse modes. See comments there. */
 			case 1001: /* mouse highlight mode; can hang the
 				      terminal by design when implemented. */
@@ -1792,6 +1800,27 @@ csihandle(void)
 {
 	char buf[40];
 	int len;
+
+	if (csiescseq.priv == '>') {
+		switch (csiescseq.mode[0]) {
+		case 'q': /* XTVERSION */
+			if (csiescseq.arg[0] == 0 && csiescseq.mode[1] == '\0') {
+				len = snprintf(buf, sizeof(buf), "\033P>|st-graphics(" VERSION ")\033\\");
+				if (len > 0 && len < (int)sizeof(buf))
+					ttywrite(buf, len, 0);
+				return;
+			}
+			goto unknown;
+		case 'm': /* XTMODKEYS */
+			if (csiescseq.mode[1] == '\0' &&
+			    ((csiescseq.arg[0] == 0 && csiescseq.narg <= 1) ||
+			     csiescseq.arg[0] == 4))
+				return;
+			goto unknown;
+		default:
+			goto unknown;
+		}
+	}
 
 	switch (csiescseq.mode[0]) {
 	default:
@@ -1962,9 +1991,23 @@ csihandle(void)
 		tsetmode(csiescseq.priv, 1, csiescseq.arg, csiescseq.narg);
 		break;
 	case 'm': /* SGR -- Terminal attribute (color) */
+		if (csiescseq.priv) {
+			if (csiescseq.arg[0] == 4 && csiescseq.narg == 1) {
+				ttywrite("\033[>4;0m", 7, 0);
+				break;
+			}
+			goto unknown;
+		}
 		tsetattr(csiescseq.arg, csiescseq.narg);
 		break;
 	case 'n': /* DSR -- Device Status Report */
+		if (csiescseq.priv) {
+			if (csiescseq.arg[0] == 996) {
+				sendcolorscheme();
+				break;
+			}
+			goto unknown;
+		}
 		switch (csiescseq.arg[0]) {
 		case 5: /* Status Report "OK" `0n` */
 			ttywrite("\033[0n", sizeof("\033[0n") - 1, 0);
@@ -2008,13 +2051,17 @@ csihandle(void)
 			goto unknown;
 		}
 		break;
-	case '>':
+	case '$':
 		switch (csiescseq.mode[1]) {
-		case 'q': /* XTVERSION -- Print terminal name and version */
-			len = snprintf(buf, sizeof(buf),
-				       "\033P>|st-graphics(%s)\033\\", VERSION);
-			ttywrite(buf, len, 0);
-			break;
+		case 'p': /* DECRQM -- Request Mode */
+			if (csiescseq.priv == '?' && csiescseq.arg[0] == 2031) {
+				len = snprintf(buf, sizeof(buf), "\033[?2031;%d$y",
+				               IS_SET(MODE_COLOR_SCHEME) ? 1 : 2);
+				if (len > 0 && len < (int)sizeof(buf))
+					ttywrite(buf, len, 0);
+				break;
+			}
+			goto unknown;
 		default:
 			goto unknown;
 		}
@@ -2099,6 +2146,116 @@ osc_color_response(int num, int index, int is_osc4)
 	}
 }
 
+int
+colorscheme(void)
+{
+	unsigned char r, g, b;
+
+	if (xgetcolor(defaultbg, &r, &g, &b))
+		return 1; /* default to dark */
+	/* Rec. 709 relative luminance threshold (128 * 10000) */
+	return (2126 * r + 7152 * g + 722 * b < 1280000) ? 1 : 2;
+}
+
+void
+sendcolorscheme(void)
+{
+	char buf[16];
+	int n;
+
+	n = snprintf(buf, sizeof(buf), "\033[?997;%dn", colorscheme());
+	if (n > 0 && n < (int)sizeof(buf))
+		ttywrite(buf, n, 0);
+}
+
+static int
+hexval(int c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
+
+static int
+hexencode(char *dst, size_t dstsiz, const char *src, size_t srclen)
+{
+	static const char hex[] = "0123456789abcdef";
+	size_t i;
+
+	if (srclen * 2 + 1 > dstsiz)
+		return -1;
+	for (i = 0; i < srclen; i++) {
+		dst[2 * i]     = hex[((uchar)src[i]) >> 4];
+		dst[2 * i + 1] = hex[((uchar)src[i]) & 0x0f];
+	}
+	dst[2 * srclen] = '\0';
+	return (int)(2 * srclen);
+}
+
+void
+xtgettcap(const char *s)
+{
+	const char *p = s, *sep;
+	char name[128], valhex[256], reply[600];
+	struct utsname u;
+	const char *val;
+	size_t toklen, i;
+	int hi, lo, valid, n;
+
+	while (*p) {
+		sep = strchr(p, ';');
+		toklen = sep ? (size_t)(sep - p) : strlen(p);
+		if (toklen == 0) {
+			if (!sep)
+				break;
+			p = sep + 1;
+			continue;
+		}
+
+		valid = (toklen % 2 == 0) && (toklen / 2 < sizeof(name));
+		if (valid) {
+			for (i = 0; i < toklen / 2; i++) {
+				hi = hexval((uchar)p[2 * i]);
+				lo = hexval((uchar)p[2 * i + 1]);
+				if (hi < 0 || lo < 0) {
+					valid = 0;
+					break;
+				}
+				name[i] = (char)((hi << 4) | lo);
+			}
+			name[toklen / 2] = '\0';
+		}
+
+		val = NULL;
+		if (valid) {
+			if (!strcmp(name, "indn")) {
+				val = "\033[%p1%dS";
+			} else if (!strcmp(name, "query-os-name")) {
+				if (uname(&u) == 0)
+					val = u.sysname;
+			}
+		}
+
+		if (val && hexencode(valhex, sizeof(valhex), val, strlen(val)) >= 0) {
+			n = snprintf(reply, sizeof(reply), "\033P1+r%.*s=%s\033\\",
+			             (int)toklen, p, valhex);
+		} else {
+			n = snprintf(reply, sizeof(reply), "\033P0+r%.*s\033\\",
+			             (int)toklen, p);
+		}
+		if (n > 0 && n < (int)sizeof(reply))
+			ttywrite(reply, n, 0);
+
+		if (!sep)
+			break;
+		p = sep + 1;
+	}
+}
+
 void
 strhandle(void)
 {
@@ -2111,6 +2268,12 @@ strhandle(void)
 	};
 
 	term.esc &= ~(ESC_STR_END|ESC_STR);
+	if (strescseq.type == 'P') { /* DCS -- Device Control String */
+		strescseq.buf[strescseq.len] = '\0';
+		if (strescseq.buf[0] == '+' && strescseq.buf[1] == 'q')
+			xtgettcap(strescseq.buf + 2);
+		return;
+	}
 	strparse();
 	par = (narg = strescseq.narg) ? atoi(strescseq.args[0]) : 0;
 
@@ -2153,11 +2316,16 @@ strhandle(void)
 
 			if (!strcmp(p, "?")) {
 				osc_color_response(par, osc_table[j].idx, 0);
-			} else if (xsetcolorname(osc_table[j].idx, p)) {
-				fprintf(stderr, "erresc: invalid %s color: %s\n",
-				        osc_table[j].str, p);
 			} else {
-				tfulldirt();
+				int oldscheme = (par == 11 && IS_SET(MODE_COLOR_SCHEME)) ? colorscheme() : 0;
+				if (xsetcolorname(osc_table[j].idx, p)) {
+					fprintf(stderr, "erresc: invalid %s color: %s\n",
+					        osc_table[j].str, p);
+				} else {
+					tfulldirt();
+					if (oldscheme && colorscheme() != oldscheme)
+						sendcolorscheme();
+				}
 			}
 			return;
 		case 4: /* color set */
@@ -2192,10 +2360,15 @@ strhandle(void)
 				break;
 			if ((j = par - 110) < 0 || j >= LEN(osc_table))
 				break; /* shouldn't be possible */
-			if (xsetcolorname(osc_table[j].idx, NULL)) {
-				fprintf(stderr, "erresc: %s color not found\n", osc_table[j].str);
-			} else {
-				tfulldirt();
+			{
+				int oldscheme = (par == 111 && IS_SET(MODE_COLOR_SCHEME)) ? colorscheme() : 0;
+				if (xsetcolorname(osc_table[j].idx, NULL)) {
+					fprintf(stderr, "erresc: %s color not found\n", osc_table[j].str);
+				} else {
+					tfulldirt();
+					if (oldscheme && colorscheme() != oldscheme)
+						sendcolorscheme();
+				}
 			}
 			return;
 		}
