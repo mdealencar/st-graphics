@@ -16,6 +16,7 @@
 #include <X11/keysym.h>
 #include <X11/Xft/Xft.h>
 #include <X11/XKBlib.h>
+#include <Imlib2.h>
 
 char *argv0;
 #include "arg.h"
@@ -104,7 +105,7 @@ typedef struct {
 	Window win;
 	Drawable buf;
 	GlyphFontSpec *specbuf; /* font spec buffer used for rendering */
-	Atom xembed, wmdeletewin, netwmname, netwmiconname, netwmpid;
+	Atom xembed, wmdeletewin, netwmname, netwmiconname, netwmicon, netwmpid;
 	struct {
 		XIM xim;
 		XIC xic;
@@ -202,6 +203,7 @@ static int match(uint, uint);
 
 static void run(void);
 static void usage(void);
+static void setnetwmicon(void);
 
 static void (*handler[LASTEvent])(XEvent *) = {
 	[KeyPress] = kpress,
@@ -1310,6 +1312,8 @@ xinit(int cols, int rows)
 	xw.netwmiconname = XInternAtom(xw.dpy, "_NET_WM_ICON_NAME", False);
 	XSetWMProtocols(xw.dpy, xw.win, &xw.wmdeletewin, 1);
 
+	setnetwmicon();
+
 	xw.netwmpid = XInternAtom(xw.dpy, "_NET_WM_PID", False);
 	XChangeProperty(xw.dpy, xw.win, xw.netwmpid, XA_CARDINAL, 32,
 			PropModeReplace, (uchar *)&thispid, 1);
@@ -1964,6 +1968,42 @@ xsetenv(void)
 
 	snprintf(buf, sizeof(buf), "%lu", xw.win);
 	setenv("WINDOWID", buf, 1);
+}
+
+void
+setnetwmicon(void)
+{
+	Imlib_Image image = imlib_load_image(ICON);
+
+	if (!image)
+		return;
+
+	imlib_context_set_image(image);
+
+	const uint32_t *pixels = imlib_image_get_data_for_reading_only();
+	const int width  = imlib_image_get_width();
+	const int height = imlib_image_get_height();
+	const int size = width * height + 2;
+
+	long *icon = xmalloc(size * sizeof(long));
+
+	/* set the width and height of the icon */
+	int i = 0;
+	icon[i++] = width;
+	icon[i++] = height;
+
+	/* copy the image pixels to the icon */
+	for (int j = 0; j < width * height; j++)
+		icon[i++] = (ulong)pixels[j];
+
+	/* set _NET_WM_ICON */
+	xw.netwmicon = XInternAtom(xw.dpy, "_NET_WM_ICON", False);
+	XChangeProperty(xw.dpy, xw.win, xw.netwmicon, XA_CARDINAL, 32,
+			PropModeReplace, (uchar *)icon, size);
+
+	free(icon);
+
+	imlib_free_image();
 }
 
 void
