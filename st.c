@@ -37,7 +37,7 @@
 #define ESC_ARG_SIZ   16
 #define STR_BUF_SIZ   ESC_BUF_SIZ
 #define STR_ARG_SIZ   ESC_ARG_SIZ
-#define HISTSIZE      2000
+#define HISTSIZE      ((int)histsize)
 
 /* PUA character used as an image placeholder */
 #define IMAGE_PLACEHOLDER_CHAR 0x10EEEE
@@ -128,8 +128,9 @@ typedef struct {
 	int pixh;     /* height of the text area in pixels */
 	Line *line;   /* screen */
 	Line *alt;    /* alternate screen */
-	Line hist[HISTSIZE]; /* history buffer */
+	Line *hist;   /* history ring buffer, lines allocated on first use */
 	int histi;    /* history index */
+	int histn;    /* number of lines saved in the history */
 	int scr;      /* scroll back */
 	int *dirty;   /* dirtyness of lines */
 	TCursor c;    /* cursor */
@@ -1112,6 +1113,8 @@ tnew(int col, int row)
 	term = (Term){.c = {.attr = {.fg = defaultfg,
 				     .bg = defaultbg,
 				     .decor = DECOR_DEFAULT_COLOR}}};
+	term.hist = xmalloc(MAX(HISTSIZE, 1) * sizeof(Line));
+	memset(term.hist, 0, MAX(HISTSIZE, 1) * sizeof(Line));
 	tresize(col, row);
 	treset();
 }
@@ -1158,7 +1161,7 @@ kscrollup(const Arg* a)
 
 	if (n < 0)
 		n = term.row + n;
-	n = MIN(n, HISTSIZE - term.scr);
+	n = MIN(n, term.histn - term.scr);
 
 	if (n > 0) {
 		term.scr += n;
@@ -1196,16 +1199,19 @@ tscrollup(int orig, int n, int copyhist)
 
 	LIMIT(n, 0, term.bot-orig+1);
 
-	if (copyhist && orig == 0 && !IS_SET(MODE_ALTSCREEN)) {
+	if (copyhist && orig == 0 && HISTSIZE > 0 && !IS_SET(MODE_ALTSCREEN)) {
 		for (i = 0; i < n; i++) {
 			term.histi = (term.histi + 1) % HISTSIZE;
 			temp = term.hist[term.histi];
+			if (!temp) /* contents are cleared below */
+				temp = xmalloc(term.col * sizeof(Glyph));
 			term.hist[term.histi] = term.line[orig+i];
 			term.line[orig+i] = temp;
 		}
+		term.histn = MIN(term.histn + n, HISTSIZE);
 		/* keep the viewed history lines in place while scrolled back */
 		if (term.scr > 0)
-			term.scr = MIN(term.scr + n, HISTSIZE);
+			term.scr = MIN(term.scr + n, term.histn);
 	}
 
 	tclearregion(0, orig, term.col-1, orig+n-1);
@@ -1365,21 +1371,15 @@ tsetchar(Rune u, const Glyph *attr, int x, int y)
 void
 tclearhist(void)
 {
-	int x, y;
-	Glyph *gp;
+	int i;
 
 	if (IS_SET(MODE_ALTSCREEN))
 		return;
-	for (y = 0; y < HISTSIZE; y++) {
-		for (x = 0; x < term.col; x++) {
-			gp = &term.hist[y][x];
-			gp->fg = term.c.attr.fg;
-			gp->bg = term.c.attr.bg;
-			gp->decor = term.c.attr.decor;
-			gp->mode = 0;
-			gp->u = ' ';
-		}
+	for (i = 0; i < HISTSIZE; i++) {
+		free(term.hist[i]);
+		term.hist[i] = NULL;
 	}
+	term.histi = term.histn = 0;
 	if (term.scr > 0) {
 		selclear();
 		term.scr = 0;
@@ -3146,6 +3146,8 @@ tresize(int col, int row)
 	term.tabs = xrealloc(term.tabs, col * sizeof(*term.tabs));
 
 	for (i = 0; i < HISTSIZE; i++) {
+		if (!term.hist[i])
+			continue;
 		term.hist[i] = xrealloc(term.hist[i], col * sizeof(Glyph));
 		for (j = mincol; j < col; j++) {
 			term.hist[i][j] = term.c.attr;
